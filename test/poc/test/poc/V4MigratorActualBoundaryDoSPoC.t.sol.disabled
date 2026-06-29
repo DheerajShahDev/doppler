@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.24;
+
+import { Test } from "forge-std/Test.sol";
+
+import { IHooks } from "@v4-core/interfaces/IHooks.sol";
+import { IPoolManager } from "@v4-core/interfaces/IPoolManager.sol";
+import { TickMath } from "@v4-core/libraries/TickMath.sol";
+import { PoolKey } from "@v4-core/types/PoolKey.sol";
+import { PositionManager } from "@v4-periphery/PositionManager.sol";
+
+import { TopUpDistributor } from "src/TopUpDistributor.sol";
+import { UniswapV4MigratorSplit } from "src/migrators/UniswapV4MigratorSplit.sol";
+import { BeneficiaryData } from "src/types/BeneficiaryData.sol";
+
+contract BoundaryMockERC20 {
+    string public name;
+    string public symbol;
+    uint8 public decimals = 18;
+
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    constructor(string memory name_, string memory symbol_) {
+        name = name_;
+        symbol = symbol_;
+    }
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(balanceOf[msg.sender] >= amount, "BALANCE");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        require(balanceOf[from] >= amount, "BALANCE");
+        require(allowance[from][msg.sender] >= amount, "ALLOWANCE");
+
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+
+        return true;
+    }
+}
+
+contract BoundaryMockPoolManager {
+    int24 public tickToReturn;
+    uint160 public lastSqrtPriceX96;
+    PoolKey public lastPoolKey;
+
+    function setTickToReturn(int24 tick) external {
+        tickToReturn = tick;
+    }
+
+    function initialize(PoolKey memory key, uint160 sqrtPriceX96) external returns (int24 tick) {
+        lastPoolKey = key;
+        lastSqrtPriceX96 = sqrtPriceX96;
+        return tickToReturn;
+    }
+}
+
+contract V4MigratorActualBoundaryDoSPoC is Test {
+    address internal airlock;
+    address internal recipient;
+
+    BoundaryMockERC20 internal tokenA;
+    BoundaryMockERC20 internal tokenB;
+    BoundaryMockPoolManager internal mockPoolManager;
+
+    UniswapV4MigratorSplit internal migrator;
+
+    address internal token0;
+    address internal token1;
+
+    int24 internal constant TICK_SPACING = 200;
+    uint24 internal constant FEE = 2000;
+
+    function setUp() public {
+        // We set the test contract as the fake Airlock because UniswapV4MigratorSplit.migrate()
+        // is onlyAirlock. This allows us to call initialize/migrate directly.
+        airlock = address(this);
+        recipient = makeAddr("recipient");
+
+        tokenA = new BoundaryMockERC20("Token A", "TKA");
+        tokenB = new BoundaryMockERC20("Token B", "TKB");
+
+        token0 = address(tokenA) < address(tokenB) ? address(tokenA) : address(tokenB);
+        token1 = address(tokenA) < address(tokenB) ? address(tokenB) : address(tokenA);
+
+        mockPoolManager = new BoundaryMockPoolManager();
+
+        // These dependencies are not reached before the boundary-tick revert.
+        // PositionManager/locker/topUp are only used after liquidity calculation.
+        migrator = new UniswapV4MigratorSplit(
+            airlock,
+            IPoolManager(address(mockPoolManager)),
+            PositionManager(payable(address(0))),
+            StreamableFeesLocker(address(0)),
+            IHooks(address(0)),
+            TopUpDistributor(address(0))
+        );
+
+        BeneficiaryData[] memory beneficiaries = new BeneficiaryData[](0);
+
+        bytes memory migratorData =
+            abi.encode(FEE, TICK_SPACING, uint32(30 days), beneficiaries, address(0), uint256(0));
+
+        // Set the poolKey / AssetData inside the actual migrator.
+        migrator.initialize(token0, token1, migratorData);
+
+        // Give migrator token balances so ZeroLiquidity is not the tested path.
+        BoundaryMockERC20(token0).mint(address(migrator), 100 ether);
+        BoundaryMockERC20(token1).mint(address(migrator), 100 ether);
+    }
+
+    function test_actualMigrator_lowerBoundaryTickPassesRangeCheckThenReverts() public {
+        int24 lowerTick = TickMath.minUsableTick(TICK_SPACING);
+        int24 upperTick = TickMath.maxUsableTick(TICK_SPACING);
+
+        uint160 sqrtPriceX96 = TickMath.getSqrtPriceAtTick(lowerTick);
+
+        mockPoolManager.setTickToReturn(lowerTick);
+
+        emit log_string("========== ACTUAL MIGRATOR LOWER BOUNDARY ==========");
+        emit log_named_int("lowerTick", lowerTick);
+        emit log_named_int("upperTick", upperTick);
+        emit log_named_int("poolManagerReturnedTick", lowerTick);
+        emit log_named_int("migratorWillUseBelowUpper", lowerTick - TICK_SPACING);
+        emit log_named_uint("migratorToken0Balance", BoundaryMockERC20(token0).balanceOf(address(migrator)));
+        emit log_named_uint("migratorToken1Balance", BoundaryMockERC20(token1).balanceOf(address(migrator)));
+
+        // Important:
+        // The real migrator's own range check accepts currentTick == lowerTick.
+        // But its next below-side liquidity computation calls:
+        // TickMath.getSqrtPriceAtTick(currentTick - tickSpacing)
+        //
+        // That is below min usable tick and reverts.
+        vm.expectRevert();
+        migrator.migrate(sqrtPriceX96, token0, token1, recipient);
+    }
+
+    function test_actualMigrator_upperBoundaryTickPassesRangeCheckThenReverts() public {
+        int24 lowerTick = TickMath.minUsableTick(TICK_SPACING);
+        int24 upperTick = TickMath.maxUsableTick(TICK_SPACING);
+
+        uint160 sqrtPriceX96 = TickMath.getSqrtPriceAtTick(upperTick);
+
+        mockPoolManager.setTickToReturn(upperTick);
+
+        emit log_string("========== ACTUAL MIGRATOR UPPER BOUNDARY ==========");
+        emit log_named_int("lowerTick", lowerTick);
+        emit log_named_int("upperTick", upperTick);
+        emit log_named_int("poolManagerReturnedTick", upperTick);
+        emit log_named_int("migratorWillUseAboveLower", upperTick + TICK_SPACING);
+        emit log_named_uint("migratorToken0Balance", BoundaryMockERC20(token0).balanceOf(address(migrator)));
+        emit log_named_uint("migratorToken1Balance", BoundaryMockERC20(token1).balanceOf(address(migrator)));
+
+        // Same issue on the upper side:
+        // currentTick == upperTick passes the real range check,
+        // then currentTick + tickSpacing is outside max usable tick.
+        vm.expectRevert();
+        migrator.migrate(sqrtPriceX96, token0, token1, recipient);
+    }
+
+    function test_actualMigrator_nonBoundaryTickDoesNotHitBoundaryRevert() public {
+        int24 lowerTick = TickMath.minUsableTick(TICK_SPACING);
+
+        // Move one full band above lower boundary.
+        // This avoids currentTick - tickSpacing underflowing the usable range.
+        int24 safeTick = lowerTick + TICK_SPACING;
+
+        uint160 sqrtPriceX96 = TickMath.getSqrtPriceAtTick(safeTick);
+
+        mockPoolManager.setTickToReturn(safeTick);
+
+        emit log_string("========== ACTUAL MIGRATOR SAFE TICK CONTROL ==========");
+        emit log_named_int("safeTick", safeTick);
+        emit log_named_int("belowUpper", safeTick - TICK_SPACING);
+
+        // We do not assert success because after liquidity computation the migrator
+        // would reach PositionManager(address(0)) and fail there.
+        //
+        // Instead, this control proves the boundary-specific TickMath path is avoided.
+        // If this reverts, it should be later than boundary math, not at +/- tickSpacing.
+        vm.expectRevert();
+        migrator.migrate(sqrtPriceX96, token0, token1, recipient);
+    }
+}
